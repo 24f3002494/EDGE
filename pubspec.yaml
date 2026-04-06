@@ -1,0 +1,46 @@
+name: study_assistant
+description: Offline AI Study Assistant powered by on-device LLM
+
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # On-device LLM (llama.cpp wrapper)
+
+  # PDF text extraction
+  syncfusion_flutter_pdf: ^27.1.48
+
+  # ONNX Runtime for MiniLM embeddings
+  onnxruntime: ^1.4.0
+
+  # File picker
+  file_picker: ^8.0.3
+
+  # Storage paths
+  path_provider: ^2.1.3
+
+  # HTTP download
+  http: ^1.2.1
+
+  # Progress indicator for download
+  percent_indicator: ^4.2.3
+
+  # Markdown rendering for answers
+  flutter_markdown: ^0.7.3
+  llamadart: ^0.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/models/minilm.onnx
