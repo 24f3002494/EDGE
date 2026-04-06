@@ -7,12 +7,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:percent_indicator/percent_indicator.dart';
 import 'home_screen.dart';
 
-// Phi-3 Mini 4K Instruct Q4_K_M — ~2.2 GB, good balance of speed vs quality
-// TinyLlama 1.1B Chat Q4 (~600MB)
+// Gemma 4 E2B Q4 (RECOMMENDED)
 const _modelUrl =
-    'https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf';
+'https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-UD-Q4_K_XL.gguf';
 
-const _modelFileName = 'tinyllama-q4.gguf';
+const _modelFileName = 'gemma4-e2b-q4.gguf';
 
 class ModelDownloadScreen extends StatefulWidget {
   const ModelDownloadScreen({super.key});
@@ -70,6 +69,13 @@ class _ModelDownloadScreenState extends State<ModelDownloadScreen> {
       await sink.flush();
       await sink.close();
 
+final downloadedFile = File(path);
+final fileSize = await downloadedFile.length();
+
+if (fileSize < 3000000000) { // < 1GB → definitely incomplete
+  await downloadedFile.delete();
+  throw Exception('Download incomplete. File too small.');
+}
       setState(() {
         _progress = 1.0;
         _status = 'Download complete!';

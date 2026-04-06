@@ -6,7 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'screens/home_screen.dart';
 import 'screens/model_download_screen.dart';
 
-const _modelFileName = 'tinyllama-q4.gguf';
+const _modelFileName = 'gemma4-e2b-q4.gguf';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const StudyAssistantApp());
