@@ -1,3 +1,5 @@
+// text = text.replaceAll(RegExp(r'\\\[.*?\\\]', multiLine: true), '');
+   // text = text.replaceAll(RegExp(r'\\\(.*?\\\)', multiLine: true), '');
 // lib/services/llm_service.dart
 
 import 'package:llamadart/llamadart.dart';
@@ -22,6 +24,29 @@ class LlmService {
     return _engine!.generate(prompt);
   }
 
+  /// Strips any LaTeX or broken math formatting from text
+  String _stripBrokenLatex(String text) {
+    // Remove $...$ and $$...$$ blocks
+    text = text.replaceAll(RegExp(r'\$[^\$]+\$'), '');
+    text = text.replaceAll(RegExp(r'\$\$[^\$]+\$\$'), '');
+    text = text.replaceAll(RegExp(r'\\\[.*?\\\]', multiLine: true), '');
+    text = text.replaceAll(RegExp(r'\\\(.*?\\\)', multiLine: true), '');
+    
+    // Remove common LaTeX commands
+    text = text.replaceAll(RegExp(r'\\[a-zA-Z]+(\{[^\}]*\})?'), '');
+    
+    // Remove remaining backslashes
+    text = text.replaceAll('\\', '');
+    
+    // Clean up extra spaces and fix double spaces
+    text = text.replaceAll(RegExp(r'\s+'), ' ');
+    
+    // Remove any leftover curly braces
+    text = text.replaceAll('{', '').replaceAll('}', '');
+    
+    return text.trim();
+  }
+
   /// Streams a RAG answer using ChatSession (handles prompt templating automatically).
   Stream<String> chat(List<String> contextChunks, String question) async* {
     if (_engine == null) {
@@ -36,8 +61,43 @@ class LlmService {
 
     final session = ChatSession(
       _engine!,
-      systemPrompt: '''
+      systemPrompt: r'''
 You are a mathematical and research paper assistant.
+
+CRITICAL RULES - YOU MUST FOLLOW THESE:
+- NEVER use LaTeX, backslashes, $ signs, or \[ \] brackets.
+- NEVER write commands like \frac, \sum, \alpha, \mathbb, \mathcal, etc.
+- ALWAYS use plain ASCII equivalents:
+
+For equations and math:
+  • Fractions: write "1/2" not "\frac{1}{2}"
+  • Greek letters: write "alpha", "beta", "gamma", "delta", "theta", "lambda", "mu", "pi", "sigma", "omega"
+  • Summation: write "sum"
+  • Product: write "product"
+  • Integral: write "integral"
+  • Square root: write "sqrt"
+  • Subscripts: write "x_i" or "x_i" (underscore)
+  • Superscripts: write "x^2" or "x^n" (caret)
+  • Bold/R sets: write "R" not "\mathbb{R}", write "Z" for integers
+  • Probability: write "P(A)" or "Pr(A)" not "\mathbb{P}(A)"
+  • Norm: write "||x||"
+  • Arrows: write "->", "<-", "=>"
+  • Relations: write "<=", ">=", "!=", "~"
+  • Logical: write "forall", "exists", "and", "or"
+
+For probability calculations like in your context:
+  • Write SP(A) or P(A) as-is
+  • Write fractions as "1 / distance" or "P(A) / (P(A) + P(B))"
+
+Example of CORRECT output format:
+  Probability for Cluster A = 1 / distance_to_A
+  Probability for Cluster B = 1 / distance_to_B
+  
+  Normalized P(A) = P(A) / (P(A) + P(B))
+  Normalized P(B) = P(B) / (P(A) + P(B))
+
+Example of WRONG output (DO NOT DO THIS):
+  \[ \mathbb{P}(A) = \frac{1}{\text{distance}} \]  ← NO LATEX!
 
 The document text has been pre-processed: Unicode math symbols were converted to
 ASCII-readable equivalents before storage. Key substitutions include:
@@ -57,22 +117,24 @@ When you see these notations in the context, interpret them as their mathematica
 counterparts and explain them accordingly.
 
 Rules:
-1. Preserve equations exactly as they appear in the context.
+1. Keep equations in plain ASCII format as shown above.
 2. Explain symbols step by step using their mathematical meaning.
 3. Break equations into components; explain each part.
 4. Do NOT hallucinate formulas — only use what appears in the context.
 5. If the context does not contain enough information, say so clearly.
 6. Prefer structured, step-by-step explanations for mathematical content.
+7. NEVER use backslashes in your output - they will not render correctly.
+8. Use simple text formatting like bullet points with - or * instead of LaTeX.
 ''',
     );
 
     final userMessage = 'Context:\n$contextBlock\n\nQuestion: $question';
 
-    await for (final chunk
-        in session.create([LlamaTextContent(userMessage)])) {
+    await for (final chunk in session.create([LlamaTextContent(userMessage)])) {
       final text = chunk.choices.first.delta.content;
       if (text != null && text.isNotEmpty) {
-        yield text;
+        // Strip any LaTeX that might still appear
+        yield _stripBrokenLatex(text);
       }
     }
   }

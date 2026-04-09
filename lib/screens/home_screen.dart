@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'; // for compute()
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 import '../models/chat_message.dart';
 import '../services/pdf_service.dart';
 import '../services/chunker_service.dart';
@@ -83,12 +84,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final chunks = _chunker.chunk(text);
 
       // ── Embed chunks one-by-one, yielding to the event loop between each ──
-      // FIX: Previously all embed() calls blocked the main isolate in a tight
-      // loop. For large PDFs (100+ chunks) this caused ANR / OOM on Android.
-      // We now yield after every single chunk via Future.microtask and report
-      // progress so the user sees the indexing bar advance.
       for (int i = 0; i < chunks.length; i++) {
-        // Yield to the event loop so the UI stays responsive.
         await Future.microtask(() {});
 
         final embedding = await _embeddingService.embed(chunks[i]);
@@ -136,10 +132,6 @@ class _HomeScreenState extends State<HomeScreen> {
       // 2. Retrieve top-5 chunks
       final results = _vectorStore.search(qEmbedding, text, topK: 5);
 
-      // FIX: Previously chunks were silently truncated to 500 chars before
-      // being passed to the LLM. This cut off equations and mid-sentence
-      // reasoning. Now we pass the full chunk (the LLM context window is
-      // large enough). Source previews are still capped for display only.
       final chunks = results.map((r) => r.chunk).toList();
 
       final previews = chunks
@@ -450,6 +442,55 @@ class _MessageBubble extends StatefulWidget {
 class _MessageBubbleState extends State<_MessageBubble> {
   bool _showSources = false;
 
+  /// Checks if the text contains LaTeX math delimiters
+  bool _containsLatex(String text) {
+    return text.contains(r'\[') ||
+        text.contains(r'\]') ||
+        text.contains(r'\(') ||
+        text.contains(r'\)') ||
+        (text.contains(r'\$') && 
+         text.split(r'\$').length >= 3); // At least one pair of $ signs
+  }
+
+  /// Renders content with appropriate widget (LaTeX or Markdown)
+  Widget _renderContent(String content, bool isStreaming) {
+    if (content.isEmpty && isStreaming) {
+      return const Text('▌', style: TextStyle(color: Colors.white, fontSize: 14));
+    }
+
+    // Check if the content contains LaTeX
+    if (_containsLatex(content)) {
+      return Math.tex(
+        content,
+        textStyle: const TextStyle(color: Colors.white, fontSize: 14),
+        onErrorFallback: (exception) {
+          // Fallback to plain text if LaTeX fails to parse
+          return Text(
+            content,
+            style: const TextStyle(color: Colors.white, fontSize: 14),
+          );
+        },
+      );
+    } else {
+      // Render as Markdown for non-LaTeX content
+      return MarkdownBody(
+        data: content,
+        styleSheet: MarkdownStyleSheet(
+          p: const TextStyle(color: Colors.white, fontSize: 14, height: 1.5),
+          code: const TextStyle(
+              color: Color(0xFF7DD3FC),
+              backgroundColor: Color(0xFF0F172A),
+              fontSize: 13),
+          codeblockDecoration: BoxDecoration(
+            color: const Color(0xFF0F172A),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          listBullet: const TextStyle(color: Color(0xFF6366F1), fontSize: 14),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isUser = widget.message.role == MessageRole.user;
@@ -475,29 +516,14 @@ class _MessageBubbleState extends State<_MessageBubble> {
             child: isUser
                 ? Text(
                     widget.message.content,
-                    style:
-                        const TextStyle(color: Colors.white, fontSize: 14),
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      MarkdownBody(
-                        data: widget.message.content.isEmpty &&
-                                widget.message.isStreaming
-                            ? '▌'
-                            : widget.message.content,
-                        styleSheet: MarkdownStyleSheet(
-                          p: const TextStyle(
-                              color: Colors.white, fontSize: 14, height: 1.5),
-                          code: const TextStyle(
-                              color: Color(0xFF7DD3FC),
-                              backgroundColor: Color(0xFF0F172A),
-                              fontSize: 13),
-                          codeblockDecoration: BoxDecoration(
-                            color: const Color(0xFF0F172A),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                        ),
+                      _renderContent(
+                        widget.message.content,
+                        widget.message.isStreaming,
                       ),
                       if (widget.message.isStreaming) ...[
                         const SizedBox(height: 6),
@@ -519,8 +545,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                 _showSources
                     ? '▲ Hide sources'
                     : '▼ Show sources (${widget.message.sourcePreviews.length})',
-                style:
-                    const TextStyle(color: Color(0xFF6366F1), fontSize: 12),
+                style: const TextStyle(color: Color(0xFF6366F1), fontSize: 12),
               ),
             ),
             if (_showSources) ...[
@@ -532,8 +557,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                       decoration: BoxDecoration(
                         color: const Color(0xFF0F172A),
                         borderRadius: BorderRadius.circular(8),
-                        border:
-                            Border.all(color: const Color(0xFF334155)),
+                        border: Border.all(color: const Color(0xFF334155)),
                       ),
                       child: Text(
                         '[${e.key + 1}] ${e.value}',
