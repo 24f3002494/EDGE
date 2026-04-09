@@ -1,10 +1,11 @@
 // lib/screens/home_screen.dart
 
+import 'dart:async';
+import 'dart:ui' show FontFeature;
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'; // for compute()
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
-import 'package:flutter_math_fork/flutter_math.dart';
 import '../models/chat_message.dart';
 import '../services/pdf_service.dart';
 import '../services/chunker_service.dart';
@@ -41,6 +42,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // Progress for the embedding phase (0.0 – 1.0, null = not indexing)
   double? _indexProgress;
+
+  // ── Generation timer ─────────────────────────────────────────────────────
+  final Stopwatch _genStopwatch = Stopwatch();
+  Timer? _tickTimer;
+  int _elapsedMs = 0;
 
   @override
   void initState() {
@@ -119,6 +125,16 @@ class _HomeScreenState extends State<HomeScreen> {
     if (text.isEmpty || _answering || _vectorStore.isEmpty) return;
 
     _inputController.clear();
+
+    // ── Start generation timer ──────────────────────────────────────────
+    _genStopwatch.reset();
+    _genStopwatch.start();
+    _elapsedMs = 0;
+    _tickTimer?.cancel();
+    _tickTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+      if (mounted) setState(() => _elapsedMs = _genStopwatch.elapsedMilliseconds);
+    });
+
     setState(() {
       _messages.add(ChatMessage(role: MessageRole.user, content: text));
       _answering = true;
@@ -130,7 +146,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final qEmbedding = await _embeddingService.embed(text);
 
       // 2. Retrieve top-5 chunks
-      final results = _vectorStore.search(qEmbedding, text, topK: 5);
+      final results = _vectorStore.search(qEmbedding, text, topK: 3);
 
       final chunks = results.map((r) => r.chunk).toList();
 
@@ -148,24 +164,49 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _messages.add(assistantMsg));
 
       final buffer = StringBuffer();
+      DateTime _lastRender = DateTime.now();
+
       await for (final token in _llmService.chat(chunks, text)) {
         buffer.write(token);
-        setState(() {
-          _messages[_messages.length - 1] = assistantMsg.copyWith(
-            content: buffer.toString(),
-            isStreaming: true,
-          );
-        });
-        _scrollToBottom();
+        // Only re-render every 80 ms instead of on every token.
+        // This alone cuts UI work by ~10× on a fast model.
+        final now = DateTime.now();
+        if (now.difference(_lastRender).inMilliseconds >= 80) {
+          _lastRender = now;
+          setState(() {
+            _messages[_messages.length - 1] = assistantMsg.copyWith(
+              content: buffer.toString(),
+              isStreaming: true,
+            );
+          });
+          _scrollToBottom();
+        }
       }
 
+      // ── Stop timer and stamp the final message ──────────────────────
+      _genStopwatch.stop();
+      _tickTimer?.cancel();
+      final totalMs = _genStopwatch.elapsedMilliseconds;
+
+      // Final update with complete text and isStreaming = false,
+      // which triggers the switch from plain Text → MarkdownBody.
       setState(() {
-        _messages[_messages.length - 1] =
-            _messages.last.copyWith(isStreaming: false);
+        _messages[_messages.length - 1] = assistantMsg.copyWith(
+          content: buffer.toString(),
+          isStreaming: false,
+          generationMs: totalMs,
+        );
         _answering = false;
+        _elapsedMs = 0;
       });
+      _scrollToBottom();
     } catch (e) {
-      setState(() => _answering = false);
+      _genStopwatch.stop();
+      _tickTimer?.cancel();
+      setState(() {
+        _answering = false;
+        _elapsedMs = 0;
+      });
       _showError('Generation error: $e');
     }
   }
@@ -194,6 +235,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _tickTimer?.cancel();
     _llmService.dispose();
     _embeddingService.dispose();
     _pdfService.dispose();
@@ -407,13 +449,9 @@ class _HomeScreenState extends State<HomeScreen> {
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 200),
             child: _answering
-                ? const Padding(
-                    padding: EdgeInsets.all(12),
-                    child: SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Color(0xFF6366F1))),
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: _LiveTimer(elapsedMs: _elapsedMs),
                   )
                 : IconButton(
                     onPressed: canSend ? _sendMessage : null,
@@ -425,6 +463,48 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+// ── Live Timer Widget ─────────────────────────────────────────────────────────
+
+/// Displays a running mm:ss.t timer while the model is generating.
+class _LiveTimer extends StatelessWidget {
+  final int elapsedMs;
+  const _LiveTimer({required this.elapsedMs});
+
+  String _format(int ms) {
+    final s = ms ~/ 1000;
+    final m = s ~/ 60;
+    final tenths = (ms % 1000) ~/ 100;
+    return '${m.toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}.${tenths}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(
+          width: 14,
+          height: 14,
+          child: CircularProgressIndicator(
+            strokeWidth: 1.5,
+            color: Color(0xFF6366F1),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          _format(elapsedMs),
+          style: const TextStyle(
+            color: Color(0xFF6366F1),
+            fontSize: 13,
+            fontFeatures: [FontFeature.tabularFigures()],
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -442,53 +522,49 @@ class _MessageBubble extends StatefulWidget {
 class _MessageBubbleState extends State<_MessageBubble> {
   bool _showSources = false;
 
-  /// Checks if the text contains LaTeX math delimiters
-  bool _containsLatex(String text) {
-    return text.contains(r'\[') ||
-        text.contains(r'\]') ||
-        text.contains(r'\(') ||
-        text.contains(r'\)') ||
-        (text.contains(r'\$') && 
-         text.split(r'\$').length >= 3); // At least one pair of $ signs
-  }
-
-  /// Renders content with appropriate widget (LaTeX or Markdown)
+  /// Renders content with appropriate widget.
+  /// • While streaming → plain Text (zero parse cost, cursor blink)
+  /// • After streaming  → MarkdownBody (headers, bold, lists, code blocks)
   Widget _renderContent(String content, bool isStreaming) {
     if (content.isEmpty && isStreaming) {
       return const Text('▌', style: TextStyle(color: Colors.white, fontSize: 14));
     }
 
-    // Check if the content contains LaTeX
-    if (_containsLatex(content)) {
-      return Math.tex(
+    // During streaming use a plain Text widget — it's O(n) not O(n²) and
+    // avoids re-parsing the growing markdown string on every token tick.
+    if (isStreaming) {
+      return Text(
         content,
-        textStyle: const TextStyle(color: Colors.white, fontSize: 14),
-        onErrorFallback: (exception) {
-          // Fallback to plain text if LaTeX fails to parse
-          return Text(
-            content,
-            style: const TextStyle(color: Colors.white, fontSize: 14),
-          );
-        },
-      );
-    } else {
-      // Render as Markdown for non-LaTeX content
-      return MarkdownBody(
-        data: content,
-        styleSheet: MarkdownStyleSheet(
-          p: const TextStyle(color: Colors.white, fontSize: 14, height: 1.5),
-          code: const TextStyle(
-              color: Color(0xFF7DD3FC),
-              backgroundColor: Color(0xFF0F172A),
-              fontSize: 13),
-          codeblockDecoration: BoxDecoration(
-            color: const Color(0xFF0F172A),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          listBullet: const TextStyle(color: Color(0xFF6366F1), fontSize: 14),
-        ),
+        style: const TextStyle(color: Colors.white, fontSize: 14, height: 1.5),
       );
     }
+
+    // Streaming complete → render full markdown.
+    return MarkdownBody(
+      data: content,
+      selectable: true,
+      styleSheet: MarkdownStyleSheet(
+        p: const TextStyle(color: Colors.white, fontSize: 14, height: 1.5),
+        h1: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+        h2: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+        h3: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+        strong: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        em: const TextStyle(color: Color(0xFFE2E8F0), fontStyle: FontStyle.italic),
+        code: const TextStyle(
+            color: Color(0xFF7DD3FC),
+            backgroundColor: Color(0xFF0F172A),
+            fontSize: 13),
+        codeblockDecoration: BoxDecoration(
+          color: const Color(0xFF0F172A),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        listBullet: const TextStyle(color: Color(0xFF6366F1), fontSize: 14),
+        blockquote: const TextStyle(color: Color(0xFF94A3B8), fontSize: 14),
+        horizontalRuleDecoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: Color(0xFF334155))),
+        ),
+      ),
+    );
   }
 
   @override
@@ -534,6 +610,11 @@ class _MessageBubbleState extends State<_MessageBubble> {
                               strokeWidth: 1.5, color: Color(0xFF6366F1)),
                         ),
                       ],
+                      if (!widget.message.isStreaming &&
+                          widget.message.generationMs != null) ...[
+                        const SizedBox(height: 8),
+                        _GenerationTimeBadge(ms: widget.message.generationMs!),
+                      ],
                     ],
                   ),
           ),
@@ -578,4 +659,36 @@ class _MessageBubbleState extends State<_MessageBubble> {
 
 extension on VectorStore {
   bool get isNotEmpty => !isEmpty;
+}
+
+// ── Generation Time Badge ─────────────────────────────────────────────────────
+
+class _GenerationTimeBadge extends StatelessWidget {
+  final int ms;
+  const _GenerationTimeBadge({required this.ms});
+
+  String _format(int ms) {
+    if (ms < 1000) return '${ms}ms';
+    final s = ms / 1000.0;
+    return '${s.toStringAsFixed(1)}s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.timer_outlined, size: 11, color: Color(0xFF475569)),
+        const SizedBox(width: 4),
+        Text(
+          'Generated in ${_format(ms)}',
+          style: const TextStyle(
+            color: Color(0xFF475569),
+            fontSize: 11,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
 }

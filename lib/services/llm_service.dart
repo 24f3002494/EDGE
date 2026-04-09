@@ -47,6 +47,12 @@ class LlmService {
     return text.trim();
   }
 
+  // Gemma 4 wraps its chain-of-thought in a thinking block and emits
+  // <channel|> as the separator before the actual answer.
+  // We buffer the stream and suppress everything up to (and including)
+  // that marker so the user never sees the raw reasoning.
+  static const _thinkingSeparator = '<channel|>';
+
   /// Streams a RAG answer using ChatSession (handles prompt templating automatically).
   Stream<String> chat(List<String> contextChunks, String question) async* {
     if (_engine == null) {
@@ -130,12 +136,42 @@ Rules:
 
     final userMessage = 'Context:\n$contextBlock\n\nQuestion: $question';
 
+    // ── Thinking-token filter ────────────────────────────────────────────
+    // Gemma 4 emits its chain-of-thought before <channel|>.
+    // We accumulate tokens until we see that separator, then yield only
+    // the content that follows it (the real answer).
+    final thinkBuf = StringBuffer();
+    bool pastThinking = false;
+
     await for (final chunk in session.create([LlamaTextContent(userMessage)])) {
       final text = chunk.choices.first.delta.content;
-      if (text != null && text.isNotEmpty) {
-        // Strip any LaTeX that might still appear
-        yield _stripBrokenLatex(text);
+      if (text == null || text.isEmpty) continue;
+
+      if (pastThinking) {
+        // Already past the separator — yield immediately.
+        final clean = _stripBrokenLatex(text);
+        if (clean.isNotEmpty) yield clean;
+      } else {
+        thinkBuf.write(text);
+        final buffered = thinkBuf.toString();
+        final sepIdx = buffered.indexOf(_thinkingSeparator);
+
+        if (sepIdx != -1) {
+          // Found the separator — switch modes and flush the real answer part.
+          pastThinking = true;
+          final answer = buffered
+              .substring(sepIdx + _thinkingSeparator.length)
+              .trimLeft();
+          if (answer.isNotEmpty) yield _stripBrokenLatex(answer);
+        }
+        // While still buffering thinking content, yield nothing.
       }
+    }
+
+    // Safety fallback: if the model never emitted <channel|> (e.g. on a
+    // non-thinking build), yield the full buffer so the user gets an answer.
+    if (!pastThinking && thinkBuf.isNotEmpty) {
+      yield _stripBrokenLatex(thinkBuf.toString());
     }
   }
 
