@@ -1,7 +1,6 @@
 // lib/screens/home_screen.dart
 
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart'; // for compute()
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import '../models/chat_message.dart';
@@ -133,14 +132,17 @@ class _HomeScreenState extends State<HomeScreen> {
       // 1. Embed question
       final qEmbedding = await _embeddingService.embed(text);
 
-      // 2. Retrieve top-5 chunks
-      final results = _vectorStore.search(qEmbedding, text, topK: 5);
+      // 2. Retrieve top chunks.
+      // Keep context tight on mobile for faster prefill.
+      final results = _vectorStore.search(qEmbedding, text, topK: 3);
 
       // FIX: Previously chunks were silently truncated to 500 chars before
       // being passed to the LLM. This cut off equations and mid-sentence
       // reasoning. Now we pass the full chunk (the LLM context window is
       // large enough). Source previews are still capped for display only.
-      final chunks = results.map((r) => r.chunk).toList();
+      final chunks = results
+          .map((r) => _trimContextChunk(r.chunk, maxChars: 1400))
+          .toList();
 
       final previews = chunks
           .map((c) => c.length > 120 ? '${c.substring(0, 120)}…' : c)
@@ -152,30 +154,113 @@ class _HomeScreenState extends State<HomeScreen> {
         content: '',
         sourcePreviews: previews,
         isStreaming: true,
+        generationStats: const GenerationStats(
+          tokenCount: 0,
+          tokensPerSecond: 0,
+          elapsed: Duration.zero,
+          timeToFirstToken: Duration.zero,
+          stopReason: 'Generating',
+        ),
       );
       setState(() => _messages.add(assistantMsg));
 
       final buffer = StringBuffer();
-      await for (final token in _llmService.chat(chunks, text)) {
-        buffer.write(token);
+      final totalStopwatch = Stopwatch()..start();
+      int outputTokens = 0;
+      String? rawStopReason;
+      int? firstTokenAtMs;
+
+      await for (final chunk in _llmService.chat(chunks, text)) {
+        if (chunk.text.isNotEmpty) {
+          buffer.write(chunk.text);
+          firstTokenAtMs ??= totalStopwatch.elapsedMilliseconds;
+        }
+        if (chunk.completionTokens != null && chunk.completionTokens! > 0) {
+          outputTokens = chunk.completionTokens!;
+        } else if (chunk.text.isNotEmpty) {
+          outputTokens += _estimateTokenCount(chunk.text);
+        }
+        if (chunk.stopReason != null && chunk.stopReason!.trim().isNotEmpty) {
+          rawStopReason = chunk.stopReason;
+        }
+
+        final elapsedMs = totalStopwatch.elapsedMilliseconds;
+        final decodeMs = firstTokenAtMs == null ? 0 : (elapsedMs - firstTokenAtMs!);
+        final decodeSeconds = decodeMs <= 0 ? 0.001 : decodeMs / 1000.0;
+        final streamingStats = GenerationStats(
+          tokenCount: outputTokens,
+          tokensPerSecond: outputTokens / decodeSeconds,
+          elapsed: Duration(milliseconds: elapsedMs),
+          timeToFirstToken: Duration(milliseconds: firstTokenAtMs ?? 0),
+          stopReason: 'Generating',
+        );
+
         setState(() {
           _messages[_messages.length - 1] = assistantMsg.copyWith(
             content: buffer.toString(),
             isStreaming: true,
+            generationStats: streamingStats,
           );
         });
         _scrollToBottom();
       }
 
+      totalStopwatch.stop();
+      final doneElapsedMs = totalStopwatch.elapsedMilliseconds;
+      final decodeDoneMs =
+          firstTokenAtMs == null ? 0 : (doneElapsedMs - firstTokenAtMs!);
+      final decodeDoneSeconds = decodeDoneMs <= 0 ? 0.001 : decodeDoneMs / 1000.0;
+      final finalStats = GenerationStats(
+        tokenCount: outputTokens,
+        tokensPerSecond: outputTokens / decodeDoneSeconds,
+        elapsed: Duration(milliseconds: doneElapsedMs),
+        timeToFirstToken: Duration(milliseconds: firstTokenAtMs ?? 0),
+        stopReason: _humanizeStopReason(rawStopReason),
+      );
+
       setState(() {
         _messages[_messages.length - 1] =
-            _messages.last.copyWith(isStreaming: false);
+            _messages.last.copyWith(isStreaming: false, generationStats: finalStats);
         _answering = false;
       });
     } catch (e) {
       setState(() => _answering = false);
       _showError('Generation error: $e');
     }
+  }
+
+  String _humanizeStopReason(String? rawReason) {
+    if (rawReason == null || rawReason.trim().isEmpty) {
+      return 'EOS token found';
+    }
+
+    final normalized = rawReason.trim().toLowerCase();
+    if (normalized == 'eos' || normalized == 'stop') {
+      return 'EOS token found';
+    }
+    if (normalized == 'length' || normalized == 'max_tokens') {
+      return 'Max tokens reached';
+    }
+    if (normalized == 'cancelled') {
+      return 'Cancelled';
+    }
+
+    return rawReason;
+  }
+
+  int _estimateTokenCount(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return 0;
+
+    final wordCount = RegExp(r'\S+').allMatches(trimmed).length;
+    final nonSpaceChars = trimmed.replaceAll(RegExp(r'\s+'), '').length;
+    final byChars = (nonSpaceChars / 4.0).ceil();
+    return byChars > wordCount ? byChars : wordCount;
+  }
+
+  String _trimContextChunk(String text, {required int maxChars}) {
+    if (text.length <= maxChars) return text;
+    return text.substring(0, maxChars);
   }
 
   void _addSystemMessage(String content) {
@@ -450,6 +535,37 @@ class _MessageBubble extends StatefulWidget {
 class _MessageBubbleState extends State<_MessageBubble> {
   bool _showSources = false;
 
+  String _formatElapsed(Duration duration) {
+    final seconds = duration.inMilliseconds / 1000.0;
+    return '${seconds.toStringAsFixed(2)}s';
+  }
+
+  Widget _buildStatPill(IconData icon, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: const Color(0xFF334155)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: const Color(0xFF94A3B8)),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFCBD5E1),
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isUser = widget.message.role == MessageRole.user;
@@ -506,6 +622,35 @@ class _MessageBubbleState extends State<_MessageBubble> {
                           height: 14,
                           child: CircularProgressIndicator(
                               strokeWidth: 1.5, color: Color(0xFF6366F1)),
+                        ),
+                      ],
+                      if (widget.message.generationStats != null) ...[
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            _buildStatPill(
+                              Icons.speed_rounded,
+                              '${widget.message.generationStats!.tokensPerSecond.toStringAsFixed(2)} tok/s (decode)',
+                            ),
+                            _buildStatPill(
+                              Icons.memory_rounded,
+                              '${widget.message.generationStats!.tokenCount} tokens',
+                            ),
+                            _buildStatPill(
+                              Icons.schedule_rounded,
+                              'Total ${_formatElapsed(widget.message.generationStats!.elapsed)}',
+                            ),
+                            _buildStatPill(
+                              Icons.timelapse_rounded,
+                              'TTFT ${_formatElapsed(widget.message.generationStats!.timeToFirstToken)}',
+                            ),
+                            _buildStatPill(
+                              Icons.flag_rounded,
+                              'Stop: ${widget.message.generationStats!.stopReason}',
+                            ),
+                          ],
                         ),
                       ],
                     ],
