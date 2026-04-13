@@ -7,6 +7,15 @@ version: 1.0.0+1
 environment:
   sdk: '>=3.0.0 <4.0.0'
 
+hooks:
+  user_defines:
+    llamadart:
+      llamadart_native_backends:
+        platforms:
+          android-arm64:
+            backends: [vulkan]   # Vulkan is the default; opencl is opt-in
+            cpu_profile: full    # keep all CPU-path kernels as fallback
+            
 dependencies:
   flutter:
     sdk: flutter

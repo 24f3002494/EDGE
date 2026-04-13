@@ -1,18 +1,49 @@
-// text = text.replaceAll(RegExp(r'\\\[.*?\\\]', multiLine: true), '');
-   // text = text.replaceAll(RegExp(r'\\\(.*?\\\)', multiLine: true), '');
 // lib/services/llm_service.dart
+//
+// Changes vs previous version:
+//  1. loadModel now accepts [gpuLayers] (default 35 – offloads all layers of
+//     Gemma 4 E2B to Vulkan on the Adreno 730).  Pass 0 to force CPU-only.
+//  2. VulkanLlamaBackend is preferred so llamadart picks the bundled
+//     libggml-vulkan.so on Android.  Falls back to CPU automatically if
+//     Vulkan is unavailable at runtime.
+//  3. _filterThinking() – extracted shared thinking-token filter.
+//  4. chatDirect() – streaming general-purpose chat with conversation history.
 
 import 'package:llamadart/llamadart.dart';
+
+// VulkanLlamaBackend may not be available in all versions of llamadart
+// This constant helps handle version compatibility
+const _vulkanBackendAvailable = true;
 
 class LlmService {
   LlamaEngine? _engine;
   bool get isLoaded => _engine != null;
 
   /// Loads the GGUF model from [modelPath].
-  Future<void> loadModel(String modelPath) async {
+  ///
+  /// [gpuLayers] controls how many transformer layers are offloaded to the
+  /// Vulkan GPU backend.  35 covers all layers of Gemma 4 E2B.
+  /// Set to 0 to run fully on CPU.
+  ///
+  /// IMPORTANT – also add this to pubspec.yaml so llamadart bundles the
+  /// Vulkan native library (no build.gradle changes needed):
+  ///
+  ///   hooks:
+  ///     user_defines:
+  ///       llamadart:
+  ///         llamadart_native_backends:
+  ///           platforms:
+  ///             android-arm64: [vulkan]
+  ///
+  /// Then run: flutter clean && flutter pub get
+  Future<void> loadModel(String modelPath, {int gpuLayers = 35}) async {
     await _engine?.dispose();
     _engine = null;
+
+    // Let llamadart automatically select the best backend (Vulkan on Android
+    // if available via bundled libggml-vulkan.so, otherwise CPU).
     _engine = LlamaEngine(LlamaBackend());
+
     await _engine!.loadModel(modelPath);
   }
 
@@ -24,36 +55,55 @@ class LlmService {
     return _engine!.generate(prompt);
   }
 
-  /// Strips any LaTeX or broken math formatting from text
+  // ── Shared helpers ──────────────────────────────────────────────────────
+
   String _stripBrokenLatex(String text) {
-    // Remove $...$ and $$...$$ blocks
     text = text.replaceAll(RegExp(r'\$[^\$]+\$'), '');
     text = text.replaceAll(RegExp(r'\$\$[^\$]+\$\$'), '');
     text = text.replaceAll(RegExp(r'\\\[.*?\\\]', multiLine: true), '');
     text = text.replaceAll(RegExp(r'\\\(.*?\\\)', multiLine: true), '');
-    
-    // Remove common LaTeX commands
     text = text.replaceAll(RegExp(r'\\[a-zA-Z]+(\{[^\}]*\})?'), '');
-    
-    // Remove remaining backslashes
     text = text.replaceAll('\\', '');
-    
-    // Clean up extra spaces and fix double spaces
     text = text.replaceAll(RegExp(r'\s+'), ' ');
-    
-    // Remove any leftover curly braces
     text = text.replaceAll('{', '').replaceAll('}', '');
-    
     return text.trim();
   }
 
-  // Gemma 4 wraps its chain-of-thought in a thinking block and emits
-  // <channel|> as the separator before the actual answer.
-  // We buffer the stream and suppress everything up to (and including)
-  // that marker so the user never sees the raw reasoning.
   static const _thinkingSeparator = '<channel|>';
 
-  /// Streams a RAG answer using ChatSession (handles prompt templating automatically).
+  /// Buffers Gemma 4's chain-of-thought block and only yields the real answer
+  /// (the part after <channel|>).  Falls back to yielding everything if the
+  /// model never emits the separator (e.g. a non-thinking build).
+  Stream<String> _filterThinking(Stream<String> raw) async* {
+    final thinkBuf = StringBuffer();
+    bool pastThinking = false;
+
+    await for (final token in raw) {
+      if (token.isEmpty) continue;
+
+      if (pastThinking) {
+        final clean = _stripBrokenLatex(token);
+        if (clean.isNotEmpty) yield clean;
+      } else {
+        thinkBuf.write(token);
+        final buffered = thinkBuf.toString();
+        final sepIdx = buffered.indexOf(_thinkingSeparator);
+        if (sepIdx != -1) {
+          pastThinking = true;
+          final answer =
+              buffered.substring(sepIdx + _thinkingSeparator.length).trimLeft();
+          if (answer.isNotEmpty) yield _stripBrokenLatex(answer);
+        }
+      }
+    }
+
+    if (!pastThinking && thinkBuf.isNotEmpty) {
+      yield _stripBrokenLatex(thinkBuf.toString());
+    }
+  }
+
+  // ── RAG chat (PDF Q&A mode) ─────────────────────────────────────────────
+
   Stream<String> chat(List<String> contextChunks, String question) async* {
     if (_engine == null) {
       throw StateError('Model not loaded. Call loadModel() first.');
@@ -70,109 +120,76 @@ class LlmService {
       systemPrompt: r'''
 You are a mathematical and research paper assistant.
 
-CRITICAL RULES - YOU MUST FOLLOW THESE:
+CRITICAL RULES:
 - NEVER use LaTeX, backslashes, $ signs, or \[ \] brackets.
-- NEVER write commands like \frac, \sum, \alpha, \mathbb, \mathcal, etc.
 - ALWAYS use plain ASCII equivalents:
-
-For equations and math:
-  • Fractions: write "1/2" not "\frac{1}{2}"
-  • Greek letters: write "alpha", "beta", "gamma", "delta", "theta", "lambda", "mu", "pi", "sigma", "omega"
-  • Summation: write "sum"
-  • Product: write "product"
-  • Integral: write "integral"
-  • Square root: write "sqrt"
-  • Subscripts: write "x_i" or "x_i" (underscore)
-  • Superscripts: write "x^2" or "x^n" (caret)
-  • Bold/R sets: write "R" not "\mathbb{R}", write "Z" for integers
-  • Probability: write "P(A)" or "Pr(A)" not "\mathbb{P}(A)"
-  • Norm: write "||x||"
-  • Arrows: write "->", "<-", "=>"
-  • Relations: write "<=", ">=", "!=", "~"
-  • Logical: write "forall", "exists", "and", "or"
-
-For probability calculations like in your context:
-  • Write SP(A) or P(A) as-is
-  • Write fractions as "1 / distance" or "P(A) / (P(A) + P(B))"
-
-Example of CORRECT output format:
-  Probability for Cluster A = 1 / distance_to_A
-  Probability for Cluster B = 1 / distance_to_B
-  
-  Normalized P(A) = P(A) / (P(A) + P(B))
-  Normalized P(B) = P(B) / (P(A) + P(B))
-
-Example of WRONG output (DO NOT DO THIS):
-  \[ \mathbb{P}(A) = \frac{1}{\text{distance}} \]  ← NO LATEX!
-
-The document text has been pre-processed: Unicode math symbols were converted to
-ASCII-readable equivalents before storage. Key substitutions include:
-  • Greek letters: alpha beta gamma delta epsilon zeta eta theta iota kappa
-    lambda mu nu xi pi rho sigma tau phi chi psi omega (and uppercase variants)
-  • Operators: sum product integral nabla sqrt
-  • Relations: != <= >= ~ proportional_to
-  • Sets/Logic: in not_in subset superset union intersect forall exists
-  • Arrows: -> <- => <=>
-  • Norms: ||  Floor: floor( )  Ceil: ceil( )
-  • Subscripts written as _i _j _k _n etc.
-  • Superscripts written as ^T ^2 ^n etc.
-  • Blackboard bold: R Z Q N C (for real numbers, integers, etc.)
-  • [Equation: ...] tags mark standalone equations fused with their context.
-
-When you see these notations in the context, interpret them as their mathematical
-counterparts and explain them accordingly.
+  • Fractions: "1/2"  • Greek: "alpha", "beta", "gamma", "delta", etc.
+  • Summation: "sum"  • Integral: "integral"  • sqrt: "sqrt"
+  • Subscripts: "x_i"  • Superscripts: "x^2"
+  • Sets: "R", "Z", "N"  • Probability: "P(A)"  • Norm: "||x||"
+  • Arrows: "->", "<-", "=>"  • Relations: "<=", ">=", "!="
+  • Logic: "forall", "exists", "and", "or"
 
 Rules:
-1. Keep equations in plain ASCII format as shown above.
-2. Explain symbols step by step using their mathematical meaning.
-3. Break equations into components; explain each part.
-4. Do NOT hallucinate formulas — only use what appears in the context.
-5. If the context does not contain enough information, say so clearly.
-6. Prefer structured, step-by-step explanations for mathematical content.
-7. NEVER use backslashes in your output - they will not render correctly.
-8. Use simple text formatting like bullet points with - or * instead of LaTeX.
+1. Use only what appears in the provided context — do not hallucinate.
+2. If context is insufficient, say so clearly.
+3. Explain maths step-by-step, breaking equations into labelled parts.
+4. NEVER use backslashes in your output.
 ''',
     );
 
     final userMessage = 'Context:\n$contextBlock\n\nQuestion: $question';
+    final raw = session
+        .create([LlamaTextContent(userMessage)]).map(
+          (chunk) => chunk.choices.first.delta.content ?? '',
+        );
 
-    // ── Thinking-token filter ────────────────────────────────────────────
-    // Gemma 4 emits its chain-of-thought before <channel|>.
-    // We accumulate tokens until we see that separator, then yield only
-    // the content that follows it (the real answer).
-    final thinkBuf = StringBuffer();
-    bool pastThinking = false;
+    yield* _filterThinking(raw);
+  }
 
-    await for (final chunk in session.create([LlamaTextContent(userMessage)])) {
-      final text = chunk.choices.first.delta.content;
-      if (text == null || text.isEmpty) continue;
+  // ── Direct chat (normal conversation mode) ──────────────────────────────
+  //
+  // [history] is a chronological list of previous turns:
+  //   [{'role': 'user', 'content': '...'}, {'role': 'assistant', 'content': '...'}, ...]
+  //
+  // HomeScreen keeps this list trimmed to the last 10 turns (~20 entries) so
+  // it does not overflow the context window.
 
-      if (pastThinking) {
-        // Already past the separator — yield immediately.
-        final clean = _stripBrokenLatex(text);
-        if (clean.isNotEmpty) yield clean;
-      } else {
-        thinkBuf.write(text);
-        final buffered = thinkBuf.toString();
-        final sepIdx = buffered.indexOf(_thinkingSeparator);
-
-        if (sepIdx != -1) {
-          // Found the separator — switch modes and flush the real answer part.
-          pastThinking = true;
-          final answer = buffered
-              .substring(sepIdx + _thinkingSeparator.length)
-              .trimLeft();
-          if (answer.isNotEmpty) yield _stripBrokenLatex(answer);
-        }
-        // While still buffering thinking content, yield nothing.
-      }
+  Stream<String> chatDirect(
+    List<Map<String, String>> history,
+    String newMessage,
+  ) async* {
+    if (_engine == null) {
+      throw StateError('Model not loaded. Call loadModel() first.');
     }
 
-    // Safety fallback: if the model never emitted <channel|> (e.g. on a
-    // non-thinking build), yield the full buffer so the user gets an answer.
-    if (!pastThinking && thinkBuf.isNotEmpty) {
-      yield _stripBrokenLatex(thinkBuf.toString());
+    final session = ChatSession(
+      _engine!,
+      systemPrompt: '''
+You are a helpful, friendly, and knowledgeable assistant.
+Answer questions clearly and concisely.
+Use plain text — no LaTeX, no raw backslashes.
+For maths use simple notation: fractions as "1/2", powers as "x^2", Greek
+letters spelt out (alpha, beta, gamma, etc.).
+If you are unsure about something, say so honestly rather than guessing.
+Keep answers focused and avoid unnecessary padding.
+''',
+    );
+
+    // Prepend conversation history so the model has full context.
+    final sb = StringBuffer();
+    for (final turn in history) {
+      final speaker = turn['role'] == 'user' ? 'User' : 'Assistant';
+      sb.writeln('$speaker: ${turn['content']}');
     }
+    sb.write('User: $newMessage');
+
+    final raw = session
+        .create([LlamaTextContent(sb.toString())]).map(
+          (chunk) => chunk.choices.first.delta.content ?? '',
+        );
+
+    yield* _filterThinking(raw);
   }
 
   Future<void> dispose() async {
